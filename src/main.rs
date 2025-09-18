@@ -1,4 +1,3 @@
-use core::num;
 use std::{
     f32::EPSILON,
     sync::Arc,
@@ -23,10 +22,10 @@ fn main() {
         num_classifications: 10,
     };
 
-    let max_steps = 10000;
+    let max_steps = 1000;
 
-    let trials_per_thread = 10;
-    let threads = 1;
+    let trials_per_thread = 1000;
+    let threads = 10;
 
     let mut handles: Vec<JoinHandle<Vec<f64>>> = vec![];
     let mut convergences = vec![];
