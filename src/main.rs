@@ -6,7 +6,7 @@
 use burn::backend::ndarray::NdArrayDevice;
 use burn::{
     backend::{autodiff::Autodiff, ndarray::NdArray},
-    data::dataloader::{BatchDataLoader, DataLoaderBuilder},
+    data::dataloader::{DataLoaderBuilder, batcher::Batcher},
     nn::{
         LeakyRelu, LeakyReluConfig, Linear, LinearConfig, loss::CrossEntropyLoss,
         loss::CrossEntropyLossConfig,
@@ -23,6 +23,8 @@ use burn::{
         metric::{AccuracyMetric, LossMetric},
     },
 };
+
+use burn_dataset::vision::{MnistDataset, MnistItem};
 
 // ------------------------------
 // Backend: Autodiff over NdArray
@@ -44,12 +46,12 @@ pub struct ARNNConfig {
 }
 
 #[derive(Module, Debug)]
-pub struct ARNN<Bk: Backend> {
+pub struct ARNN<B: Backend> {
     // state-conditioned encoders and value direction
-    q_net: Linear<Bk>, // state -> [m * d]
-    k_net: Linear<Bk>, // state -> [m * n]
-    v_net: Linear<Bk>, // state -> [d]
-    head: Linear<Bk>,  // state -> logits [num_classes]
+    q_net: Linear<B>, // state -> [m * d]
+    k_net: Linear<B>, // state -> [m * n]
+    v_net: Linear<B>, // state -> [d]
+    head: Linear<B>,  // state -> logits [num_classes]
     act: LeakyRelu,
 
     // hyper-params
@@ -61,19 +63,11 @@ pub struct ARNN<Bk: Backend> {
     eps: f32,
 
     // loss stored once (optionally weighted)
-    loss: CrossEntropyLoss<Bk>,
+    loss: CrossEntropyLoss<B>,
 }
 
 impl ARNNConfig {
-    pub fn init<Bk: Backend>(&self, device: &Bk::Device) -> ARNN<Bk> {
-        // Optional class weights tensor
-        let loss_cfg = if let Some(w) = &self.class_weights {
-            let w_tensor = Tensor::<Bk, 1>::from_floats(w.clone(), device);
-            CrossEntropyLossConfig::new().with_weights(Some(w_tensor))
-        } else {
-            CrossEntropyLossConfig::new()
-        };
-
+    pub fn init<B: Backend>(&self, device: &B::Device) -> ARNN<B> {
         ARNN {
             q_net: LinearConfig::new(self.state_size, self.cmp_size * self.state_size).init(device),
             k_net: LinearConfig::new(self.state_size, self.cmp_size * self.input_size).init(device),
@@ -88,15 +82,15 @@ impl ARNNConfig {
             alpha: self.alpha,
             eps: self.eps,
 
-            loss: loss_cfg.init(device), // stored CE (unweighted by default)
+            loss: CrossEntropyLossConfig::new().init(device), // stored CE (unweighted by default)
         }
     }
 }
 
-impl<Bk: Backend> ARNN<Bk> {
+impl<B: Backend> ARNN<B> {
     /// One refinement step over a batch.
     /// x: [b, n], s: [b, d]  →  s⁺: [b, d]
-    fn forward_step(&self, x: Tensor<Bk, 2>, s: Tensor<Bk, 2>) -> Tensor<Bk, 2> {
+    fn forward_step(&self, x: Tensor<B, 2>, s: Tensor<B, 2>) -> Tensor<B, 2> {
         let b = s.dims()[0];
         let d = self.state_size;
         let n = self.input_size;
@@ -114,12 +108,12 @@ impl<Bk: Backend> ARNN<Bk> {
         let v = self.act.forward(self.v_net.forward(s.clone())); // [b,d]
 
         // q_res(b,m) = Σ_d q(b,m,d)*s(b,d)
-        let s_exp = s.clone().reshape([b, 1, d]);
-        let q_res = (q * s_exp.broadcast([b, m, d])).sum_dim(2); // [b,m]
+        let s_exp = s.clone().unsqueeze_dim(1);
+        let q_res = (q * s_exp).sum_dim(2); // [b,m]
 
         // k_res(b,m) = Σ_n k(b,m,n)*x(b,n)
-        let x_exp = x.clone().reshape([b, 1, n]);
-        let k_res = (k * x_exp.broadcast([b, m, n])).sum_dim(2); // [b,m]
+        let x_exp = x.clone().unsqueeze_dim(1);
+        let k_res = (k * x_exp).sum_dim(2); // [b,m]
 
         // cosine gate r(b) in [-1,1]
         let eps = self.eps;
@@ -134,9 +128,9 @@ impl<Bk: Backend> ARNN<Bk> {
     }
 
     /// Batched forward that the trainer uses: [b, n] -> logits [b, num_classes].
-    pub fn forward(&self, x: Tensor<Bk, 2>) -> Tensor<Bk, 2> {
+    pub fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
         let b = x.dims()[0];
-        let mut s: Tensor<Bk, 2> = Tensor::random(
+        let mut s: Tensor<B, 2> = Tensor::random(
             [b, self.state_size],
             tensor::Distribution::Normal(0.0, 1e-3),
             &x.device(),
@@ -150,9 +144,9 @@ impl<Bk: Backend> ARNN<Bk> {
     /// Docs-style helper: returns ClassificationOutput (loss + logits + targets).
     pub fn forward_classification(
         &self,
-        x: Tensor<Bk, 2>,            // [b, n]
-        targets: Tensor<Bk, 1, Int>, // [b] class indices
-    ) -> ClassificationOutput<Bk> {
+        x: Tensor<B, 2>,            // [b, n]
+        targets: Tensor<B, 1, Int>, // [b] class indices
+    ) -> ClassificationOutput<B> {
         let logits = self.forward(x);
         let loss = self.loss.forward(logits.clone(), targets.clone());
         ClassificationOutput::new(loss, logits, targets)
@@ -162,34 +156,32 @@ impl<Bk: Backend> ARNN<Bk> {
 // ------------------------------
 // Batch + Batcher (MNIST)
 // ------------------------------
-#[derive(Clone)]
-pub struct MnistBatch<Bk: Backend> {
-    pub images: Tensor<Bk, 2>,       // [b, 784]
-    pub targets: Tensor<Bk, 1, Int>, // [b]
+#[derive(Clone, Debug)]
+pub struct MnistBatch<B: Backend> {
+    pub images: Tensor<B, 2>,       // [b, 784]
+    pub targets: Tensor<B, 1, Int>, // [b]
 }
 
-#[derive(Clone)]
-pub struct MnistBatcher<Bk: Backend> {
-    device: Bk::Device,
-}
+#[derive(Clone, Debug)]
+pub struct MnistBatcher;
 
-impl<Bk: Backend> MnistBatcher<Bk> {
-    pub fn new(device: Bk::Device) -> Self {
-        Self { device }
-    }
-}
-
-impl<Bk: Backend> Batcher<MnistItem, MnistBatch<Bk>> for MnistBatcher<Bk> {
-    fn batch(&self, items: Vec<MnistItem>) -> MnistBatch<Bk> {
+impl<B: Backend> Batcher<B, MnistItem, MnistBatch<B>> for MnistBatcher {
+    fn batch(&self, items: Vec<MnistItem>, device: &B::Device) -> MnistBatch<B> {
         let b = items.len();
         let mut xs: Vec<f32> = Vec::with_capacity(b * 28 * 28);
         let mut ys: Vec<i64> = Vec::with_capacity(b);
         for it in items {
-            xs.extend(it.image.iter().map(|&p| (p as f32) / 255.0));
+            xs.extend(
+                it.image
+                    .iter()
+                    .map(|r| r.iter().map(|&p| (p as f32) / 255.0))
+                    .into_iter()
+                    .flatten(),
+            );
             ys.push(it.label as i64);
         }
-        let images = Tensor::<Bk, 2>::from_floats(xs, &self.device).reshape([b, 28 * 28]);
-        let targets = Tensor::<Bk, 1, Int>::from_ints(ys, &self.device);
+        let images = Tensor::<B, 2>::from_floats(xs.as_slice(), device).reshape([b, 28 * 28]);
+        let targets = Tensor::<B, 1, Int>::from_ints(ys.as_slice(), device);
         MnistBatch { images, targets }
     }
 }
@@ -197,16 +189,16 @@ impl<Bk: Backend> Batcher<MnistItem, MnistBatch<Bk>> for MnistBatcher<Bk> {
 // ------------------------------
 // Train / Valid steps (docs style)
 // ------------------------------
-impl<Bk: AutodiffBackend> TrainStep<MnistBatch<Bk>, ClassificationOutput<Bk>> for ARNN<Bk> {
-    fn step(&self, batch: MnistBatch<Bk>) -> TrainOutput<ClassificationOutput<Bk>> {
+impl<B: AutodiffBackend> TrainStep<MnistBatch<B>, ClassificationOutput<B>> for ARNN<B> {
+    fn step(&self, batch: MnistBatch<B>) -> TrainOutput<ClassificationOutput<B>> {
         let item = self.forward_classification(batch.images, batch.targets);
         // backward on the loss, return grads + item
         TrainOutput::new(self, item.loss.backward(), item)
     }
 }
 
-impl<Bk: Backend> ValidStep<MnistBatch<Bk>, ClassificationOutput<Bk>> for ARNN<Bk> {
-    fn step(&self, batch: MnistBatch<Bk>) -> ClassificationOutput<Bk> {
+impl<B: Backend> ValidStep<MnistBatch<B>, ClassificationOutput<B>> for ARNN<B> {
+    fn step(&self, batch: MnistBatch<B>) -> ClassificationOutput<B> {
         self.forward_classification(batch.images, batch.targets)
     }
 }
@@ -215,34 +207,38 @@ impl<Bk: Backend> ValidStep<MnistBatch<Bk>, ClassificationOutput<Bk>> for ARNN<B
 // Main: datasets, learner, fit
 // ------------------------------
 fn main() {
+    std::fs::remove_dir_all("artifacts").expect("Failed to clear artifacts directory");
+
     // Device / seed
     let device = NdArrayDevice::default();
-    B::seed(42);
+    let seed = 42;
+    B::seed(seed);
 
     // Data loaders
     let batch_size = 64;
-    let train_loader = DataLoaderBuilder::new(MnistBatcher::<B>::new(device.clone()))
+    let train_loader = DataLoaderBuilder::new(MnistBatcher)
         .batch_size(batch_size)
-        .shuffle(42)
+        .shuffle(seed)
         .num_workers(4)
         .build(MnistDataset::train());
-    let valid_loader = DataLoaderBuilder::new(MnistBatcher::<B>::new(device.clone()))
+
+    let valid_loader = DataLoaderBuilder::new(MnistBatcher)
         .batch_size(batch_size)
-        .shuffle(42)
+        .shuffle(seed)
         .num_workers(4)
         .build(MnistDataset::test());
 
     // Model
     let cfg = ARNNConfig {
-        state_size: 64,
+        state_size: 32,
         input_size: 28 * 28,
         cmp_size: 16,
         num_classes: 10,
         refine_steps: 6, // feel free to anneal 4→6→8
         alpha: 0.5,
         eps: 1e-8,
-        class_weights: None, // or Some(vec![...]) if you want fixed weights
     };
+
     let model: ARNN<B> = cfg.init(&device);
 
     // Learner
@@ -264,6 +260,6 @@ fn main() {
     // Train → save
     let trained = learner.fit(train_loader, valid_loader);
     trained
-        .save_file("artifacts/arnn", &CompactRecorder::new())
+        .save_file(format!("artifacts/arnn-{}", seed), &CompactRecorder::new())
         .unwrap();
 }
