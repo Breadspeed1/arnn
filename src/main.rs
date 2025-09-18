@@ -3,7 +3,9 @@
 // burn = { version = "0.18", features = ["train", "ndarray"] }
 // burn-dataset = "0.18"
 
+use burn::backend::Wgpu;
 use burn::backend::ndarray::NdArrayDevice;
+use burn::backend::wgpu::WgpuDevice;
 use burn::{
     backend::{autodiff::Autodiff, ndarray::NdArray},
     data::dataloader::{DataLoaderBuilder, batcher::Batcher},
@@ -27,9 +29,9 @@ use burn::{
 use burn_dataset::vision::{MnistDataset, MnistItem};
 
 // ------------------------------
-// Backend: Autodiff over NdArray
+// Backend: Autodiff over wgpu
 // ------------------------------
-type B = Autodiff<NdArray>;
+type B = Autodiff<Wgpu>;
 
 // ------------------------------
 // Config and Model
@@ -121,7 +123,7 @@ impl<B: Backend> ARNN<B> {
         let kn = l2_norm(k_res.clone(), 1) + eps; // [b]
         let dot = (q_res * k_res).sum_dim(1); // [b]
         let r = dot / (qn * kn); // [b]
-        let r_exp = r.unsqueeze_dim(1); // [b,1]
+        let r_exp = r.squeeze(1); // [b,1]
 
         // residual update: s + alpha * r * v
         s + v * r_exp * self.alpha
@@ -135,8 +137,15 @@ impl<B: Backend> ARNN<B> {
             tensor::Distribution::Normal(0.0, 1e-3),
             &x.device(),
         );
-        for _ in 0..self.refine_steps {
+
+        let k: usize = 4;
+
+        for t in 0..self.refine_steps {
             s = self.forward_step(x.clone(), s);
+
+            if t + 1 < self.refine_steps && (self.refine_steps - (t + 1)) % k == 0 {
+                //s = s.detach(); // <-- breaks the tape to avoid giant graphs
+            }
         }
         self.head.forward(s)
     }
@@ -180,7 +189,7 @@ impl<B: Backend> Batcher<B, MnistItem, MnistBatch<B>> for MnistBatcher {
             );
             ys.push(it.label as i64);
         }
-        let images = Tensor::<B, 2>::from_floats(xs.as_slice(), device).reshape([b, 28 * 28]);
+        let images = Tensor::<B, 1>::from_floats(xs.as_slice(), device).reshape([b, 28 * 28]);
         let targets = Tensor::<B, 1, Int>::from_ints(ys.as_slice(), device);
         MnistBatch { images, targets }
     }
@@ -207,10 +216,12 @@ impl<B: Backend> ValidStep<MnistBatch<B>, ClassificationOutput<B>> for ARNN<B> {
 // Main: datasets, learner, fit
 // ------------------------------
 fn main() {
-    std::fs::remove_dir_all("artifacts").expect("Failed to clear artifacts directory");
+    if std::fs::exists("artifacts").expect("Could not read artifacts directory") {
+        std::fs::remove_dir_all("artifacts").expect("Failed to clear artifacts directory");
+    }
 
     // Device / seed
-    let device = NdArrayDevice::default();
+    let device = WgpuDevice::default();
     let seed = 42;
     B::seed(seed);
 
@@ -219,22 +230,22 @@ fn main() {
     let train_loader = DataLoaderBuilder::new(MnistBatcher)
         .batch_size(batch_size)
         .shuffle(seed)
-        .num_workers(4)
+        .num_workers(8)
         .build(MnistDataset::train());
 
     let valid_loader = DataLoaderBuilder::new(MnistBatcher)
         .batch_size(batch_size)
         .shuffle(seed)
-        .num_workers(4)
+        .num_workers(2)
         .build(MnistDataset::test());
 
     // Model
     let cfg = ARNNConfig {
-        state_size: 32,
+        state_size: 16,
         input_size: 28 * 28,
-        cmp_size: 16,
+        cmp_size: 8,
         num_classes: 10,
-        refine_steps: 6, // feel free to anneal 4→6→8
+        refine_steps: 50, // feel free to anneal 4→6→8
         alpha: 0.5,
         eps: 1e-8,
     };
@@ -249,11 +260,11 @@ fn main() {
         .metric_valid_numeric(LossMetric::new())
         .with_file_checkpointer(CompactRecorder::new())
         .devices(vec![device.clone()])
-        .num_epochs(3)
+        .num_epochs(100)
         .summary()
         .build(
             model,
-            burn::optim::AdamConfig::new().init(),
+            burn::optim::AdamWConfig::new().init(),
             1e-3, // learning rate
         );
 
