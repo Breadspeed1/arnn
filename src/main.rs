@@ -98,7 +98,6 @@ impl<B: Backend> ARNN<B> {
         let n = self.input_size;
         let m = self.cmp_size;
 
-        // Encoders
         let q = self
             .act
             .forward(self.q_net.forward(s.clone()))
@@ -109,23 +108,27 @@ impl<B: Backend> ARNN<B> {
             .reshape([b, m, n]); // [b,m,n]
         let v = self.act.forward(self.v_net.forward(s.clone())); // [b,d]
 
-        // q_res(b,m) = Σ_d q(b,m,d)*s(b,d)
-        let s_exp = s.clone().unsqueeze_dim(1);
-        let q_res = (q * s_exp).sum_dim(2); // [b,m]
+        // Expand batch-wise
+        let s_exp = s.clone().unsqueeze_dim(1); // [b,1,d]
+        let x_exp = x.clone().unsqueeze_dim(1); // [b,1,n]
 
-        // k_res(b,m) = Σ_n k(b,m,n)*x(b,n)
-        let x_exp = x.clone().unsqueeze_dim(1);
-        let k_res = (k * x_exp).sum_dim(2); // [b,m]
+        // Reduce last dim, then DROP it to get [b,m]
+        let q_res: Tensor<B, 2> = (q * s_exp).sum_dim(2).squeeze(2); // [b,m]
+        let k_res = (k * x_exp).sum_dim(2).squeeze(2); // [b,m]
 
-        // cosine gate r(b) in [-1,1]
+        // Norms over m dimension → [b]
         let eps = self.eps;
-        let qn = l2_norm(q_res.clone(), 1) + eps; // [b]
-        let kn = l2_norm(k_res.clone(), 1) + eps; // [b]
-        let dot = (q_res * k_res).sum_dim(1); // [b]
-        let r = dot / (qn * kn); // [b]
-        let r_exp = r.squeeze(1); // [b,1]
+        let qn: Tensor<B, 1> = l2_norm(q_res.clone(), 1).squeeze(1) + eps; // [b]
+        let kn = l2_norm(k_res.clone(), 1).squeeze(1) + eps; // [b]
 
-        // residual update: s + alpha * r * v
+        // Dot over m → [b]
+        let dot = (q_res * k_res).sum_dim(1).squeeze(1); // [b]
+
+        // Cosine gate → [b] then expand to [b,1]
+        let r = dot / (qn * kn); // [b]
+        let r_exp = r.unsqueeze_dim(1); // [b,1]
+
+        // Update → [b,d]
         s + v * r_exp * self.alpha
     }
 
@@ -226,24 +229,24 @@ fn main() {
     B::seed(seed);
 
     // Data loaders
-    let batch_size = 64;
+    let batch_size = 128;
     let train_loader = DataLoaderBuilder::new(MnistBatcher)
         .batch_size(batch_size)
         .shuffle(seed)
-        .num_workers(8)
+        .num_workers(1)
         .build(MnistDataset::train());
 
     let valid_loader = DataLoaderBuilder::new(MnistBatcher)
         .batch_size(batch_size)
         .shuffle(seed)
-        .num_workers(2)
+        .num_workers(1)
         .build(MnistDataset::test());
 
     // Model
     let cfg = ARNNConfig {
         state_size: 16,
         input_size: 28 * 28,
-        cmp_size: 8,
+        cmp_size: 4,
         num_classes: 10,
         refine_steps: 50, // feel free to anneal 4→6→8
         alpha: 0.5,
@@ -260,7 +263,7 @@ fn main() {
         .metric_valid_numeric(LossMetric::new())
         .with_file_checkpointer(CompactRecorder::new())
         .devices(vec![device.clone()])
-        .num_epochs(100)
+        .num_epochs(500)
         .summary()
         .build(
             model,
