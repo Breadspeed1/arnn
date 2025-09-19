@@ -109,12 +109,12 @@ impl<B: Backend> ARNN<B> {
         let v = self.act.forward(self.v_net.forward(s.clone())); // [b,d]
 
         // Expand batch-wise
-        let s_exp = s.clone().unsqueeze_dim(1); // [b,1,d]
-        let x_exp = x.clone().unsqueeze_dim(1); // [b,1,n]
+        let s_exp = s.clone().unsqueeze_dim(2); // [b,d,1]
+        let x_exp = x.clone().unsqueeze_dim(2); // [b,n,1]
 
         // Reduce last dim, then DROP it to get [b,m]
-        let q_res: Tensor<B, 2> = (q * s_exp).sum_dim(2).squeeze(2); // [b,m]
-        let k_res = (k * x_exp).sum_dim(2).squeeze(2); // [b,m]
+        let q_res: Tensor<B, 2> = (q.matmul(s_exp)).sum_dim(2).squeeze(2); // [b,m]
+        let k_res = (k.matmul(x_exp)).sum_dim(2).squeeze(2); // [b,m]
 
         // Norms over m dimension → [b]
         let eps = self.eps;
@@ -192,8 +192,10 @@ impl<B: Backend> Batcher<B, MnistItem, MnistBatch<B>> for MnistBatcher {
             );
             ys.push(it.label as i64);
         }
-        let images = Tensor::<B, 1>::from_floats(xs.as_slice(), device).reshape([b, 28 * 28]);
-        let targets = Tensor::<B, 1, Int>::from_ints(ys.as_slice(), device);
+        let images = Tensor::<B, 1>::from_floats(xs.as_slice(), device)
+            .reshape([b, 28 * 28])
+            .no_grad();
+        let targets = Tensor::<B, 1, Int>::from_ints(ys.as_slice(), device).no_grad();
         MnistBatch { images, targets }
     }
 }
@@ -229,11 +231,11 @@ fn main() {
     B::seed(seed);
 
     // Data loaders
-    let batch_size = 128;
+    let batch_size = 256;
     let train_loader = DataLoaderBuilder::new(MnistBatcher)
         .batch_size(batch_size)
         .shuffle(seed)
-        .num_workers(1)
+        .num_workers(10)
         .build(MnistDataset::train());
 
     let valid_loader = DataLoaderBuilder::new(MnistBatcher)
@@ -244,11 +246,11 @@ fn main() {
 
     // Model
     let cfg = ARNNConfig {
-        state_size: 16,
+        state_size: 64,
         input_size: 28 * 28,
-        cmp_size: 4,
+        cmp_size: 16,
         num_classes: 10,
-        refine_steps: 50, // feel free to anneal 4→6→8
+        refine_steps: 15, // feel free to anneal 4→6→8
         alpha: 0.5,
         eps: 1e-8,
     };
